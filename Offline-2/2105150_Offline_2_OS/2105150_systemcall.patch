@@ -1,0 +1,522 @@
+diff --git a/Makefile b/Makefile
+index f8c820e..44eb11f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -28,6 +28,7 @@ OBJS = \
+   $K/sysfile.o \
+   $K/kernelvec.o \
+   $K/plic.o \
++  $K/syscall_stat.o \
+   $K/virtio_disk.o
+ 
+ # riscv64-unknown-elf- or riscv64-linux-gnu-
+@@ -139,6 +140,9 @@ UPROGS=\
+ 	$U/_grind\
+ 	$U/_wc\
+ 	$U/_zombie\
++	$U/_myprog\
++	$U/_history\
++	
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/kernel/defs.h b/kernel/defs.h
+index d1b6bb9..1f1b899 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -8,7 +8,7 @@ struct spinlock;
+ struct sleeplock;
+ struct stat;
+ struct superblock;
+-
++struct syscall_stat;
+ // bio.c
+ void            binit(void);
+ struct buf*     bread(uint, uint);
+@@ -106,7 +106,9 @@ void            yield(void);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
+ void            procdump(void);
+-
++int             getuid(void);
++int             setuid(int);
++int             history(int, struct syscall_stat*);
+ // swtch.S
+ void            swtch(struct context*, struct context*);
+ 
+diff --git a/kernel/main.c b/kernel/main.c
+index f0d3171..a331437 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -3,7 +3,12 @@
+ #include "memlayout.h"
+ #include "riscv.h"
+ #include "defs.h"
++#include "syscall_stat.h" 
++// #include "syscall_stat.c"// Add this line to include the full definition of struct syscall_stat
+ 
++// Declare sys_stats as external if it's defined elsewhere
++// extern struct syscall_stat sys_stats[];
++// extern void sysstatinit(void);
+ volatile static int started = 0;
+ 
+ // start() jumps here in supervisor mode on all CPUs.
+@@ -19,6 +24,18 @@ main()
+     kinit();         // physical page allocator
+     kvminit();       // create kernel page table
+     kvminithart();   // turn on paging
++    sysstatinit();   // initialize our syscall_stat table
++      // --- test: print the first few entries to the console ---
++  //   printf(">>> syscall_stat table after init:\n");
++  //   for(int i = 0; i < 5; i++){
++  //   // print syscall number, its name, and the zeroed counters
++  //   printf("  %d: name=\"%s\", count=%d, time=%d\n",
++  //           i,
++  //           sys_stats[i].name,
++  //           sys_stats[i].count,
++  //           sys_stats[i].accum_time);
++  // }
++  // printf(">>> end of test\n");
+     procinit();      // process table
+     trapinit();      // trap vectors
+     trapinithart();  // install kernel trap vector
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 130d9ce..22afeab 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -5,7 +5,10 @@
+ #include "spinlock.h"
+ #include "proc.h"
+ #include "defs.h"
+-
++#include "syscall.h"
++#include "syscall_stat.h" 
++#include <stddef.h>
++#include <stdint.h>
+ struct cpu cpus[NCPU];
+ 
+ struct proc proc[NPROC];
+@@ -693,3 +696,67 @@ procdump(void)
+     printf("\n");
+   }
+ }
++
++int uid=123;
++int getuid(void)
++{
++  return uid;
++}
++
++int setuid(int newuid)
++{
++  uid = newuid;
++  return 1 ;
++}
++// whether to include struct syscall_stat* st or not ..............................
++int history(int sys_id, struct syscall_stat* user_buffer)
++{
++  // Argument 1: proc->pagetable
++  // Why we pass it: copyout uses this to translate the user‐space virtual address ubuf into the correct physical pages and to check permissions.........................
++  // Argument 3: (char*)&sys_stats[num]
++  //   This casts the address of the kernel’s sys_stats[num] entry to a char* (i.e. a byte pointer).
++  // It tells copyout where in kernel memory to read the data from...............
++  // Argument 4: sizeof(sys_stats[num])
++  //   The number of bytes to copy.
++  //   sizeof(sys_stats[num]) is the size of one struct syscall_stat (name[16] + two ints + lock).................
++  struct proc *p = myproc();
++  int entry_bytes = offsetof(struct syscall_stat, lock);
++  if (sys_id == -1)
++  {
++    for (int i = 0 ; i < NSYSCALL; i++)
++    {
++      
++      acquire(&sys_stats[i].lock);
++      // printf("after lock ");
++      //  if(copyout(p->pagetable,(uint64)(user_buffer + i ),(char*)&sys_stats[i],sizeof(sys_stats[i])) < 0 )
++      // if(copyout(p->pagetable,(uint64)(user_buffer + i ),(char*)&sys_stats[i],entry_bytes) < 0 )
++      uint8_t *uptr = (uint8_t*)user_buffer + i * entry_bytes;
++      if(copyout(p->pagetable,(uint64)(uptr ),(char*)&sys_stats[i],entry_bytes) < 0 )
++      {
++          release(&sys_stats[i].lock);
++          printf("failed copyout %d ",i+1);
++          return - 1;
++      }
++        
++      release(&sys_stats[i].lock);
++    }
++    
++  }
++  else 
++  {
++    acquire(&sys_stats[sys_id - 1].lock);
++    if(copyout(p->pagetable,(uint64)user_buffer,(char*)&sys_stats[sys_id - 1],entry_bytes) < 0 )
++        return - 1;
++    release(&sys_stats[sys_id - 1].lock);
++  }
++  return 0 ;
++}
++// // copy only up to the 'accum_time' field, excluding the lock
++// int entry_size = offsetof(struct syscall_stat, lock);
++// for (int i = 0; i < NSYSCALL; i++) {
++//   uint8_t *uptr = (uint8_t*)user_buffer + i * entry_size;
++//   if (copyout(p->pagetable,
++//               (uint64)uptr,
++//               (char*)&sys_stats[i],
++//               entry_size) < 0)
++//     return -1;
+\ No newline at end of file
+diff --git a/kernel/spinlock.h b/kernel/spinlock.h
+index 4392820..5316640 100644
+--- a/kernel/spinlock.h
++++ b/kernel/spinlock.h
+@@ -1,3 +1,5 @@
++#ifndef ISSPINLOCK
++#define ISSPINLOCK
+ // Mutual exclusion lock.
+ struct spinlock {
+   uint locked;       // Is the lock held?
+@@ -6,4 +8,4 @@ struct spinlock {
+   char *name;        // Name of lock.
+   struct cpu *cpu;   // The cpu holding the lock.
+ };
+-
++#endif
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index ed65409..bbb7333 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -6,7 +6,7 @@
+ #include "proc.h"
+ #include "syscall.h"
+ #include "defs.h"
+-
++#include "syscall_stat.h"
+ // Fetch the uint64 at addr from the current process.
+ int
+ fetchaddr(uint64 addr, uint64 *ip)
+@@ -101,6 +101,9 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_getuid(void);
++extern uint64 sys_setuid(void);
++extern uint64 sys_history(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,19 +129,59 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_history]   sys_history,
++};
++char *sys_call_names[] = {
++[SYS_fork]   "fork",
++[SYS_exit]   "exit",
++[SYS_wait]   "wait",
++[SYS_pipe]   "pipe",
++[SYS_read]   "read",
++[SYS_kill]   "kill",
++[SYS_exec]   "exec",
++[SYS_fstat]  "fstat",
++[SYS_chdir]  "chdir",
++[SYS_dup]    "dup",
++[SYS_getpid] "getpid",
++[SYS_sbrk]   "sbrk",
++[SYS_sleep]  "sleep",
++[SYS_uptime] "uptime",
++[SYS_open]   "open",
++[SYS_write]  "write",
++[SYS_mknod]  "mknod",
++[SYS_unlink] "unlink",
++[SYS_link]   "link",
++[SYS_mkdir]  "mkdir",
++[SYS_close]  "close",
++[SYS_history]  "history",
+ };
+-
+ void
+ syscall(void)
+ {
+   int num;
++  int start_tick, end_tick,ret;
+   struct proc *p = myproc();
++  // The SBI front-end puts the syscall number into register a7; we read it from the trap frame....................................................
++  num = p->trapframe->a7; 
+ 
+-  num = p->trapframe->a7;
+   if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
+     // Use num to lookup the system call function for num, call it,
+     // and store its return value in p->trapframe->a0
+-    p->trapframe->a0 = syscalls[num]();
++    acquire(&tickslock);
++    start_tick = ticks;
++    release(&tickslock);
++    ret = syscalls[num]();// I have stored return value of sys call .........................
++
++    acquire(&tickslock);
++    end_tick = ticks;
++    release(&tickslock);
++    acquire(&sys_stats[num - 1].lock);
++    sys_stats[num-1].accum_time += (end_tick - start_tick);
++    sys_stats[num - 1].count++;
++    release(&sys_stats[num - 1].lock);
++    
++    // p->trapframe->a0 = syscalls[num]();
++    p->trapframe->a0 = ret ;
+   } else {
+     printf("%d %s: unknown sys call %d\n",
+             p->pid, p->name, num);
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index bc5f356..99d2ff7 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -1,4 +1,5 @@
+ // System call numbers
++#define NSYSCALL     22
+ #define SYS_fork    1
+ #define SYS_exit    2
+ #define SYS_wait    3
+@@ -20,3 +21,6 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_history 22
++
++// extern char* sys_call_names[];
+\ No newline at end of file
+diff --git a/kernel/syscall_stat.c b/kernel/syscall_stat.c
+new file mode 100644
+index 0000000..b34f37b
+--- /dev/null
++++ b/kernel/syscall_stat.c
+@@ -0,0 +1,38 @@
++#include "types.h"
++#include "param.h"     
++// #include "string.h"
++#include "memlayout.h"
++#include "spinlock.h"
++// #include "spinlock.h"
++#include "riscv.h"
++#include "proc.h"   
++#include "defs.h"
++#include "syscall_stat.h"
++#include "syscall.h"
++struct syscall_stat sys_stats[NSYSCALL];
++extern char* sys_call_names[];
++void sysstatinit(void)
++{
++    int i = 0;
++    while (i < NSYSCALL)
++    {
++        //     This takes the address of the lock field inside the i-th syscall_stat entry.
++
++        //     In other words, it tells xv6 “here is the spinlock object you need to initialize.”
++
++        // "scstat"
++
++        //     This is a short text label (up to 16 characters) given to the lock for debugging purposes.
++
++    // If you ever have a lock inversion or a deadlock and enable xv6’s lock-debugging prints, you’ll see this name in the kernel’s logs, helping you identify which lock is at fault.
++        // printf("hello before initlock\n");
++        initlock(&sys_stats[i].lock,"scstat");
++        // printf("hello after initlock\n");
++        safestrcpy(sys_stats[i].name,sys_call_names[i+1],NAME_LEN);
++        // printf("after string copy\n");
++        sys_stats[i].count = 0 ;
++        sys_stats[i].accum_time = 0;
++        i++;
++    }
++    
++}
+\ No newline at end of file
+diff --git a/kernel/syscall_stat.h b/kernel/syscall_stat.h
+new file mode 100644
+index 0000000..6e191e5
+--- /dev/null
++++ b/kernel/syscall_stat.h
+@@ -0,0 +1,15 @@
++// This is the start of an “include guard,” which prevents this header from being processed more than once if it’s #included multiple times.
++#ifndef SYSCALL_STAT_H
++#define SYSCALL_STAT_H
++#include "spinlock.h"
++#define NAME_LEN 16
++struct syscall_stat {
++    char name[NAME_LEN];
++    int count;
++    int accum_time;
++    struct spinlock lock;
++};
++extern struct syscall_stat sys_stats[];
++extern void sysstatinit(void);
++// The global table, indexed 0 .. N0_SYSCALL-1
++#endif
+\ No newline at end of file
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3b4d5bd..4142201 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -5,7 +5,8 @@
+ #include "memlayout.h"
+ #include "spinlock.h"
+ #include "proc.h"
+-
++#include "syscall.h"
++// struct sy
+ uint64
+ sys_exit(void)
+ {
+@@ -91,3 +92,33 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++// remove.....................................
++uint64
++sys_setuid(void)
++{
++  int uid;
++  argint(0,&uid);
++  if(uid < 0 || uid > 65536)
++    return -1;
++  return setuid(uid);
++}
++
++uint64
++sys_history(void)
++{
++  int sys_id;
++  //struct stat *st;
++  // On RISC-V xv6 (the 64-bit port you’re using), all user‐space addresses are 64 bits wide, so any function that pulls a pointer or address from user registers has to store it in a 64-bit type. That’s why we write:
++  uint64 user_buffer;
++  argint(0,&sys_id);
++  // if(sys_id < 0)
++  //   return -1;
++  // Here, n is 1, so it grabs the second argument (a1 register on RISC-V), interprets it as a pointer, and stores it into the uint64 you passed by pointer.
++  
++  argaddr(1, &user_buffer);
++  if ((sys_id < -1) ||  sys_id > NSYSCALL)
++    return -1;
++  
++  return history(sys_id,(struct syscall_stat*)user_buffer);
++}
+diff --git a/user/gibuid.c b/user/gibuid.c
+new file mode 100644
+index 0000000..cf1d2fc
+--- /dev/null
++++ b/user/gibuid.c
+@@ -0,0 +1,21 @@
++// #include "kernel/types.h"
++// #include "kernel/stat.h"
++// #include "user/user.h"
++// int main()
++// {
++//     int uid = getuid();
++//     printf("hello world, uid = %d\n", uid);
++
++//     if(setuid(456))
++//     {
++//         printf("successful\n");
++//     }
++//     else
++//     {
++//         printf("Failed\n");
++//     }
++//     uid = getuid();
++//     printf("hello world, uid = %d\n", uid);
++
++//    return 0;
++// }
+diff --git a/user/history.c b/user/history.c
+new file mode 100644
+index 0000000..4ae9a11
+--- /dev/null
++++ b/user/history.c
+@@ -0,0 +1,39 @@
++#include "kernel/types.h"
++// #include "kernel/stat.h"
++#include "kernel/syscall.h"
++#include "user/user.h"
++#include <stdint.h>
++#define NAME_LEN 16
++struct syscall_stat {
++    char name[NAME_LEN];
++    int count;
++    int accum_time;
++    // uint64_t _padding; 
++    // struct spinlock lock;
++};
++static struct syscall_stat stats[NSYSCALL];
++int main(int argc, char *argv[])
++{
++    int id = -1 ;
++    if(argc == 2)
++    {
++        id = atoi(argv[1]);
++    }
++    // struct syscall_stat stats[NSYSCALL];
++    if(history(id,stats) < 0 )
++    {
++        printf("history: invalid arguments or error\n");
++        exit(1);
++    }
++    if(id == -1)
++    {
++        for(int i = 0; i< NSYSCALL; i++)
++        {
++            printf("%d: syscall: %s, #: %d, time: %d\n", i + 1,stats[i].name,stats[i].count,stats[i].accum_time);
++        }
++    }
++    else {
++        printf("%d: syscall: %s, #: %d, time: %d\n", id,stats[0].name,stats[0].count,stats[0].accum_time);
++    }
++    exit(0);
++}
+\ No newline at end of file
+diff --git a/user/myprog.c b/user/myprog.c
+new file mode 100644
+index 0000000..f5a1644
+--- /dev/null
++++ b/user/myprog.c
+@@ -0,0 +1,16 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++int main()
++{
++   printf("hello world\n");
++   char buf[10];
++   gets(buf, 9);
++   int num = atoi(buf);
++
++
++   printf("%d^2 = %d\n", num, num * num);
++
++
++   return 0;
++}
+diff --git a/user/user.h b/user/user.h
+index f16fe27..f70ae7b 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -22,7 +22,10 @@ int getpid(void);
+ char* sbrk(int);
+ int sleep(int);
+ int uptime(void);
+-
++// int getuid(void);
++// int setuid(int);
++struct syscall_stat; // Forward declaration if not already defined elsewhere
++int history(int sys_id, struct syscall_stat*);
+ // ulib.c
+ int stat(const char*, struct stat*);
+ char* strcpy(char*, const char*);
+diff --git a/user/usys.pl b/user/usys.pl
+index 01e426e..9d54e5b 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -36,3 +36,4 @@ entry("getpid");
+ entry("sbrk");
+ entry("sleep");
+ entry("uptime");
++entry("history");

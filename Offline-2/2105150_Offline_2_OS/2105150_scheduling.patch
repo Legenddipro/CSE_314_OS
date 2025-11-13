@@ -1,0 +1,1287 @@
+diff --git a/.vscode/settings.json b/.vscode/settings.json
+new file mode 100644
+index 0000000..5f94f34
+--- /dev/null
++++ b/.vscode/settings.json
+@@ -0,0 +1,5 @@
++{
++    "files.associations": {
++        "types.h": "c"
++    }
++}
+\ No newline at end of file
+diff --git a/Makefile b/Makefile
+index f8c820e..b80fccb 100644
+--- a/Makefile
++++ b/Makefile
+@@ -28,6 +28,7 @@ OBJS = \
+   $K/sysfile.o \
+   $K/kernelvec.o \
+   $K/plic.o \
++  $K/syscall_stat.o \
+   $K/virtio_disk.o
+ 
+ # riscv64-unknown-elf- or riscv64-linux-gnu-
+@@ -139,6 +140,10 @@ UPROGS=\
+ 	$U/_grind\
+ 	$U/_wc\
+ 	$U/_zombie\
++	$U/_myprog\
++	$U/_history\
++	$U/_dummyproc\
++	$U/_testprocinfo\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+@@ -160,7 +165,7 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
+ 	then echo "-gdb tcp::$(GDBPORT)"; \
+ 	else echo "-s -p $(GDBPORT)"; fi)
+ ifndef CPUS
+-CPUS := 3
++CPUS := 1
+ endif
+ 
+ QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+diff --git a/dummy_gpt.c b/dummy_gpt.c
+new file mode 100644
+index 0000000..c369af1
+--- /dev/null
++++ b/dummy_gpt.c
+@@ -0,0 +1,120 @@
++// ------------------------------------------------------------------------------------------------------------------
++// File: dummyproc.c
++//
++// Compile inside xv6 as a user program (e.g. add to UPROGS in Makefile).
++// ------------------------------------------------------------------------------------------------------------------
++
++// Include the basic type definitions (uint, etc.) and user‐level syscall prototypes.
++#include "types.h"   // defines uint, etc.  
++#include "user.h"    // defines fork(), exit(), printf(), yield(), settickets(), wait(), atoll(), etc.  
++
++// Forward‐declare the two new syscalls (in case user.h doesn’t already declare them):
++extern int settickets(int number);  
++
++int
++main(int argc, char *argv[])
++{
++    // ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
++    // 1) Parse command‐line arguments
++    // ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
++
++    // If the user did not pass in “number of tickets,” default to -1 so that
++    // the kernel’s settickets() routine will assign the DEFAULT_TICKET_COUNT.
++    //
++    // NOTE: atoi() returns an int.  Passing -1 to settickets() means “use default.”
++    int requested_tickets = -1;  
++    if(argc >= 2) {
++        // argv[1] is the string representing tickets, e.g. "43".
++        requested_tickets = atoi(argv[1]);
++        // If they typed 0 or a negative number, settickets() should notice that
++        // and revert to default.  We leave that checking to the syscall itself.
++    }
++
++    // Call our new syscall, settickets(requested_tickets).
++    // If it returns < 0, print an error and exit.
++    if(settickets(requested_tickets) < 0) {
++        printf(2, "dummyproc: settickets(%d) failed\n", requested_tickets);
++        exit();
++    }
++
++    // Next parameter: how many iterations of our “dummy loop” to run.
++    // We will store it in an unsigned 32‐bit integer so it can go up to 2^32−1.
++    unsigned int loop_count = 0;
++    if(argc >= 3) {
++        // atoll() parses a (possibly large) decimal string into a 64‐bit long long.
++        // Then we cast it down to 32 bits.  If it exceeds 2^32−1, it wraps—but
++        // the assignment tells us not to exceed 4294967295 anyway.
++        loop_count = (unsigned int) atoll(argv[2]);
++    } else {
++        // If no second argument was given, pick a conservative default (1 billion).
++        loop_count = 1000000000U;
++    }
++
++    // ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
++    // 2) Fork once so we have a parent and a child
++    // ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
++    int pid = fork();
++    if(pid < 0) {
++        // fork() failed—print an error and quit.
++        printf(2, "dummyproc: fork failed\n");
++        exit();
++    }
++
++    // ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
++    // 3) Both the parent and the child run a “dummy loop” of length loop_count.
++    //    The child occasionally calls yield() to simulate “voluntarily relinquish CPU.”
++    // ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
++
++    if(pid == 0) {
++        // ============ CHILD PROCESS ============
++
++        // We want the child to occasionally yield() so that it “blocks”
++        // before finishing its whole time slice.  That way, you can test
++        // the MLFQ rule: “If a process voluntarily relinquishes, it is promoted.”
++        //
++        // For simplicity, let’s say: every (loop_count / 10) iterations, call yield().
++        // If loop_count is small, we at least want to call yield() at i=0 once.
++        unsigned int yield_interval = loop_count / 10;
++        if(yield_interval == 0) {
++            yield_interval = 1;
++        }
++
++        // “i” is our 32‐bit loop counter.  We must ensure it never exceeds 2^32−1.
++        // By construction (loop_count <= 4294967295), it won't overflow.
++        unsigned int i = 0;
++        for(i = 0; i < loop_count; i++) {
++            // Every yield_interval iterations, voluntarily call yield():
++            if(i % yield_interval == 0) {
++                // This is our “voluntary relinquish” point.
++                // yield() is an xv6 syscall that says “I am ready to give up CPU now.”
++                // The kernel will move us out of RUNNING state and reschedule.
++                yield();
++            }
++            // Otherwise, just spin (do nothing else) until the loop finishes.
++        }
++
++        // Once the loop finishes, exit the child.
++        exit();
++
++    } else {
++        // ============ PARENT PROCESS ============
++        // The parent just spins for “loop_count” iterations
++        // without ever calling yield().  That means it always
++        // uses up its entire time slice (and so should be demoted
++        // by the MLFQ after each time slice expires).
++
++        unsigned int i = 0;
++        for(i = 0; i < loop_count; i++) {
++            // do nothing; just burn CPU cycles
++        }
++
++        // Wait for the child to finish before the parent exits.
++        wait();
++
++        // Now the parent exits.
++        exit();
++    }
++
++    // Should never reach here:
++    return 0;
++}
+diff --git a/kernel/defs.h b/kernel/defs.h
+index d1b6bb9..e650c44 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -8,7 +8,8 @@ struct spinlock;
+ struct sleeplock;
+ struct stat;
+ struct superblock;
+-
++struct syscall_stat;
++struct pstat;
+ // bio.c
+ void            binit(void);
+ struct buf*     bread(uint, uint);
+@@ -106,7 +107,11 @@ void            yield(void);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
+ void            procdump(void);
+-
++int             getuid(void);
++int             setuid(int);
++int             history(int, struct syscall_stat*);
++int             settickets(int);
++int             getpinfo(struct pstat*);
+ // swtch.S
+ void            swtch(struct context*, struct context*);
+ 
+diff --git a/kernel/main.c b/kernel/main.c
+index f0d3171..34d2fa5 100644
+--- a/kernel/main.c
++++ b/kernel/main.c
+@@ -3,7 +3,12 @@
+ #include "memlayout.h"
+ #include "riscv.h"
+ #include "defs.h"
++#include "syscall_stat.h"
++// #include "syscall_stat.c"// Add this line to include the full definition of struct syscall_stat
+ 
++// Declare sys_stats as external if it's defined elsewhere
++// extern struct syscall_stat sys_stats[];
++// extern void sysstatinit(void);
+ volatile static int started = 0;
+ 
+ // start() jumps here in supervisor mode on all CPUs.
+@@ -19,6 +24,18 @@ main()
+     kinit();         // physical page allocator
+     kvminit();       // create kernel page table
+     kvminithart();   // turn on paging
++    sysstatinit();   // initialize our syscall_stat table
++      // --- test: print the first few entries to the console ---
++  //   printf(">>> syscall_stat table after init:\n");
++  //   for(int i = 0; i < 5; i++){
++  //   // print syscall number, its name, and the zeroed counters
++  //   printf("  %d: name=\"%s\", count=%d, time=%d\n",
++  //           i,
++  //           sys_stats[i].name,
++  //           sys_stats[i].count,
++  //           sys_stats[i].accum_time);
++  // }
++  // printf(">>> end of test\n");
+     procinit();      // process table
+     trapinit();      // trap vectors
+     trapinithart();  // install kernel trap vector
+@@ -29,6 +46,8 @@ main()
+     fileinit();      // file table
+     virtio_disk_init(); // emulated hard disk
+     userinit();      // first user process
++    if(PRINT_SCHEDULING)
++    printf("after user init\n");
+     __sync_synchronize();
+     started = 1;
+   } else {
+@@ -40,6 +59,9 @@ main()
+     trapinithart();   // install kernel trap vector
+     plicinithart();   // ask PLIC for device interrupts
+   }
+-
+-  scheduler();        
++  if(PRINT_SCHEDULING)
++  printf("Hi before scheduler \n");     
++  scheduler(); 
++  if(PRINT_SCHEDULING)
++  printf("Hi after scheduler \n");       
+ }
+diff --git a/kernel/param.h b/kernel/param.h
+index 80ec6d3..822d337 100644
+--- a/kernel/param.h
++++ b/kernel/param.h
+@@ -12,4 +12,19 @@
+ #define FSSIZE       2000  // size of file system in blocks
+ #define MAXPATH      128   // maximum file path name
+ #define USERSTACK    1     // user stack pages
+-
++#define TIME_LIMIT_1 1
++#define TIME_LIMIT_2 2
++#define BOOST_INTERVAL 64
++#define DEFAULT_TICKET_COUNT 10
++#define PRINT_SCHEDULING 0
++#define PRINT_SCHEDULING_PINFO 0
++#define PRINT_SCHEDULING_ALLOC 0
++#define PRINT_ACQUIRE 0
++#define PRINT_ACQUIRE_SCHEDULE 0
++#define PRINT_PINFO 0
++#define PRINT_PINFO_TICKET 0
++#define PRINT_FORK 0
++#define PRINT_UNUSED_TESTPROC 0
++#define PRINT_BOOST 0
++#define PRINT_DEMOTION 1
++#define PRINT_PROMOTION 1
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 130d9ce..ebb5af6 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -5,7 +5,11 @@
+ #include "spinlock.h"
+ #include "proc.h"
+ #include "defs.h"
+-
++#include "syscall.h"
++#include "syscall_stat.h"
++#include "pstat.h"
++#include <stddef.h>
++#include <stdint.h>
+ struct cpu cpus[NCPU];
+ 
+ struct proc proc[NPROC];
+@@ -112,7 +116,11 @@ allocproc(void)
+   struct proc *p;
+ 
+   for(p = proc; p < &proc[NPROC]; p++) {
++    if(PRINT_SCHEDULING_ALLOC)
++      printf("before lock in allocproc.........................\n");
+     acquire(&p->lock);
++    if(PRINT_SCHEDULING_ALLOC)
++      printf("after lock in allocproc.........................\n");
+     if(p->state == UNUSED) {
+       goto found;
+     } else {
+@@ -124,7 +132,11 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
+-
++  p->current_queue = 1;
++  p->total_runtime = 0;
++  p->runtime = 0;
++  p->original_ticket = DEFAULT_TICKET_COUNT;
++  p->current_ticket = DEFAULT_TICKET_COUNT;
+   // Allocate a trapframe page.
+   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+     freeproc(p);
+@@ -145,7 +157,9 @@ found:
+   memset(&p->context, 0, sizeof(p->context));
+   p->context.ra = (uint64)forkret;
+   p->context.sp = p->kstack + PGSIZE;
+-
++  if(PRINT_SCHEDULING)
++  printf("Hi from alloc\n");
++  // release(&p->lock);
+   return p;
+ }
+ 
+@@ -235,6 +249,8 @@ userinit(void)
+   struct proc *p;
+ 
+   p = allocproc();
++  if(PRINT_SCHEDULING)
++  printf("Hi from userinit \n");
+   initproc = p;
+   
+   // allocate one user page and copy initcode's instructions
+@@ -280,8 +296,8 @@ int
+ fork(void)
+ {
+   int i, pid;
+-  struct proc *np;
+-  struct proc *p = myproc();
++  struct proc *np;// new process...........................................
++  struct proc *p = myproc();// parent process.........................................
+ 
+   // Allocate process.
+   if((np = allocproc()) == 0){
+@@ -320,8 +336,16 @@ fork(void)
+ 
+   acquire(&np->lock);
+   np->state = RUNNABLE;
++  np->original_ticket = p->original_ticket;
++  np->current_ticket = p->original_ticket;
++  if(PRINT_FORK)
++    printf("original ticket %d and current ticket %d for pid  %d\n", 
++           np->original_ticket, np->current_ticket, np->pid);
++  np->current_queue = 1;
++  np->total_runtime = 0;
++  np->runtime = 0;
+   release(&np->lock);
+-
++  
+   return pid;
+ }
+ 
+@@ -433,7 +457,22 @@ wait(uint64 addr)
+     sleep(p, &wait_lock);  //DOC: wait-sleep
+   }
+ }
+-
++int runnable_lottery(int * indices)
++{
++  struct proc *p;
++  int count = 0;
++  for(p = proc; p < &proc[NPROC]; p++) 
++  {
++     acquire(&p->lock);
++     if(p->state == RUNNABLE && p->current_queue == 1 && p->current_ticket >= 0)
++     {
++        int idx = p - proc;
++        indices[count++] = idx;
++     }
++     release(&p->lock);
++  }
++  return count;
++}
+ // Per-CPU process scheduler.
+ // Each CPU calls scheduler() after setting itself up.
+ // Scheduler never returns.  It loops, doing:
+@@ -441,6 +480,37 @@ wait(uint64 addr)
+ //  - swtch to start running that process.
+ //  - eventually that process transfers control
+ //    via swtch back to the scheduler.
++struct xorshift64_state {
++    uint64_t a;
++};
++
++/* The state must be initialized to non-zero */
++uint64_t xorshift64(struct xorshift64_state *state)
++{
++	uint64_t x = state->a;
++	x ^= x << 13;
++	x ^= x >> 7;
++	x ^= x << 17;
++	return state->a = x;
++}
++void reinitialize ()
++{
++  int total_tickets = 0;
++  struct proc *p;
++  for(p = proc; p < &proc[NPROC]; p++) 
++  {
++    if(p->state == RUNNABLE)
++      total_tickets += p->current_ticket;
++  }
++  if(total_tickets == 0)
++  {
++     for(p = proc; p < &proc[NPROC]; p++) 
++      { 
++          p->current_ticket = p->original_ticket;
++      }
++  }
++}
++static struct xorshift64_state rng = { 88172645463325252ULL };
+ void
+ scheduler(void)
+ {
+@@ -448,36 +518,132 @@ scheduler(void)
+   struct cpu *c = mycpu();
+ 
+   c->proc = 0;
++  int no_runnable_lottery;
++  int runnable_indices[NPROC];
++  // struct xorshift64_state rng;
++  // rng.a = 88172645463325252ULL; 
+   for(;;){
+     // The most recent process to run may have had interrupts
+     // turned off; enable them to avoid a deadlock if all
+     // processes are waiting.
+     intr_on();
+-
++    //when ticket counts of  all runnable processes become 0...................
++    reinitialize();
+     int found = 0;
++    while(1)
++    {
++      // declare the array and function to fill up the array
++      no_runnable_lottery = runnable_lottery(runnable_indices);
++      if (no_runnable_lottery == 0)
++      {
++        break;
++      }
++      int i = 0,total_tickets = 0;
++      
++      for (i = 0; i < no_runnable_lottery; i++)
++      {
++        p = &proc[runnable_indices[i]];
++        acquire(&p->lock);
++        total_tickets += p->current_ticket;
++        release(&p->lock);
++      }
++      uint64_t winner = xorshift64(&rng) % total_tickets;
++      int prefix = 0 ;
++      int chosen_index = -1;
++      for (i = 0; i < no_runnable_lottery; i++)
++      {
++        p = &proc[runnable_indices[i]];
++        acquire(&p->lock);
++        prefix += p->current_ticket;
++        if(prefix >= winner)
++        {
++          // swtch(&c->context, &p->context);
++          // p->runtime++;
++          // p->total_runtime++;
++          // p->current_ticket--;
++          chosen_index = runnable_indices[i];
++          release(&p->lock);
++          break;
++        }
++        release(&p->lock);
++      }
++      if (chosen_index >= 0)
++      {
++        p = &proc[chosen_index];
++        acquire(&p->lock);
++        p->state = RUNNING;
++        c->proc = p;
++        swtch(&c->context, &p->context);
++        c->proc = 0;
++        p->runtime += 1;
++        p->total_runtime += 1;
++        p->current_ticket--;
++        // demotion .........................................
++        if(p->runtime == TIME_LIMIT_1)
++        {
++            if(PRINT_DEMOTION)
++              printf("process index %d is being demoted\n",chosen_index);
++            p->current_queue = 2;
++
++        }
++          
++        p->runtime = 0;
++        release(&p->lock);
++      }
++    }
++    // Round robbin .................................................
+     for(p = proc; p < &proc[NPROC]; p++) {
++      int idx = p - proc;
++      if (PRINT_ACQUIRE_SCHEDULE)
++        printf("CPU  trying to acquire proc[%d].lock at %p\n", idx, &p->lock);
++
+       acquire(&p->lock);
+-      if(p->state == RUNNABLE) {
++      if(p->current_queue == 2 && p->state == RUNNABLE)
++      /*if(p->state == RUNNABLE)*/ {
+         // Switch to chosen process.  It is the process's job
+         // to release its lock and then reacquire it
+         // before jumping back to us.
++        // start..........................................
++        while(p->state == RUNNABLE && p->runtime < TIME_LIMIT_2)
++        {
+         p->state = RUNNING;
+         c->proc = p;
++        if(PRINT_SCHEDULING)
++        printf("before swtch\n");
+         swtch(&c->context, &p->context);
++        if(PRINT_SCHEDULING)
++        printf("after swtch\n");
+ 
+         // Process is done running for now.
+         // It should have changed its p->state before coming back.
+         c->proc = 0;
+         found = 1;
++        p->runtime += 1;
++        p->total_runtime += 1;
++        }
++        if(PRINT_SCHEDULING)
++        printf("after while loop\n");
++        // lottery scheduling.............................................
++        if(p->runtime < TIME_LIMIT_2)
++        {
++          if(PRINT_PROMOTION)
++              printf("process index %d is being promoted\n",idx);
++          p->current_queue = 1;
++        }
++        p->runtime = 0;
+       }
+       release(&p->lock);
+     }
++    if(PRINT_SCHEDULING)
++    printf("after process for loop\n");
+     if(found == 0) {
+       // nothing to run; stop running on this core until an interrupt.
+       intr_on();
+       asm volatile("wfi");
+     }
+   }
++  if(PRINT_SCHEDULING)
++    printf("after infinite for loop\n");
+ }
+ 
+ // Switch to scheduler.  Must hold only p->lock
+@@ -693,3 +859,126 @@ procdump(void)
+     printf("\n");
+   }
+ }
++
++int uid=123;
++int getuid(void)
++{
++  return uid;
++}
++
++int setuid(int newuid)
++{
++  uid = newuid;
++  return 1 ;
++}
++// whether to include struct syscall_stat* st or not ..............................
++int history(int sys_id, struct syscall_stat* user_buffer)
++{
++  // Argument 1: proc->pagetable
++  // Why we pass it: copyout uses this to translate the user‐space virtual address ubuf into the correct physical pages and to check permissions.........................
++  // Argument 3: (char*)&sys_stats[num]
++  //   This casts the address of the kernel’s sys_stats[num] entry to a char* (i.e. a byte pointer).
++  // It tells copyout where in kernel memory to read the data from...............
++  // Argument 4: sizeof(sys_stats[num])
++  //   The number of bytes to copy.
++  //   sizeof(sys_stats[num]) is the size of one struct syscall_stat (name[16] + two ints + lock).................
++  struct proc *p = myproc();
++  int entry_bytes = offsetof(struct syscall_stat, lock);
++  if (sys_id == -1)
++  {
++    for (int i = 0 ; i < NSYSCALL; i++)
++    {
++
++      acquire(&sys_stats[i].lock);
++      // printf("after lock ");
++      //  if(copyout(p->pagetable,(uint64)(user_buffer + i ),(char*)&sys_stats[i],sizeof(sys_stats[i])) < 0 )
++      // if(copyout(p->pagetable,(uint64)(user_buffer + i ),(char*)&sys_stats[i],entry_bytes) < 0 )
++      uint8_t *uptr = (uint8_t*)user_buffer + i * entry_bytes;
++      if(copyout(p->pagetable,(uint64)(uptr ),(char*)&sys_stats[i],entry_bytes) < 0 )
++      {
++          release(&sys_stats[i].lock);
++          printf("failed copyout %d ",i+1);
++          return - 1;
++      }
++
++      release(&sys_stats[i].lock);
++    }
++
++  }
++  else
++  {
++    acquire(&sys_stats[sys_id - 1].lock);
++    if(copyout(p->pagetable,(uint64)user_buffer,(char*)&sys_stats[sys_id - 1],entry_bytes) < 0 )
++        return - 1;
++    release(&sys_stats[sys_id - 1].lock);
++  }
++  return 0 ;
++}
++// // copy only up to the 'accum_time' field, excluding the lock
++// int entry_size = offsetof(struct syscall_stat, lock);
++// for (int i = 0; i < NSYSCALL; i++) {
++//   uint8_t *uptr = (uint8_t*)user_buffer + i * entry_size;
++//   if (copyout(p->pagetable,
++//               (uint64)uptr,
++//               (char*)&sys_stats[i],
++//               entry_size) < 0)
++//     return -1;
++int settickets(int ticket_numbers)
++{
++  struct proc *p = myproc();
++  int success = 0;
++  if(ticket_numbers < 1)
++  {
++    ticket_numbers = DEFAULT_TICKET_COUNT;
++    success = -1;
++  }
++  p->original_ticket = ticket_numbers;
++  p->current_ticket = ticket_numbers;
++  return success;
++}
++
++int getpinfo(struct pstat* user_buffer)
++{
++  struct pstat ks;
++  struct proc *p;
++  int i;
++  for (i = 0; i < NPROC; i++)
++  {
++    if(PRINT_SCHEDULING_PINFO)
++      printf("before proc[i]\n");
++    p = &proc[i];
++    int idx = p - proc;
++    if(PRINT_ACQUIRE)
++      printf("CPU  trying to acquire proc[%d].lock at getpinfo %p\n", idx, &p->lock);
++    acquire(&p->lock);
++    if(PRINT_ACQUIRE)
++     printf("CPU  succeeds to acquire proc[%d].lock at getpinfo %p\n", idx, &p->lock);
++
++    if(PRINT_SCHEDULING_PINFO)
++      printf("after acquire lock\n");
++    ks.inuse[i] = 0;
++    if(p->state != UNUSED)
++      ks.inuse[i] = 1;
++    // else
++    // {
++    //   release(&p->lock);
++    //   continue;
++    // }
++      
++    ks.pid[i] = p->pid;
++    ks.inQ[i] = p->current_queue;
++    ks.tickets_original[i] = p->original_ticket;
++    ks.tickets_current[i] = p->current_ticket;
++    if(PRINT_PINFO_TICKET)
++    {
++      printf("origin ticket : %d current ticket : %d \n",p->original_ticket,p->current_ticket);
++    }
++    ks.time_slices[i] = p->total_runtime;
++    release(&p->lock);
++  }
++  if(PRINT_PINFO)
++  printf("Info of all processes has filled up\n");
++  if(copyout(myproc()->pagetable,(uint64)user_buffer, (char*)&ks, sizeof(ks)) < 0)
++    return -1;
++  return 0 ;
++}
+\ No newline at end of file
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..3403450 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -104,4 +104,12 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++  int original_ticket;
++  int current_ticket;
++  int current_queue;
++  int runtime;
++  int total_runtime;
++  
+ };
++extern struct proc proc[NPROC];
++
+diff --git a/kernel/pstat.h b/kernel/pstat.h
+new file mode 100644
+index 0000000..0467a31
+--- /dev/null
++++ b/kernel/pstat.h
+@@ -0,0 +1,13 @@
++# ifndef _PSTAT_H_
++# define _PSTAT_H_
++# include "param.h"
++struct pstat {
++int pid [ NPROC ]; // the process ID of each process
++int inuse [ NPROC ]; // whether this slot of the process table is being used (1 or 0)
++int inQ [ NPROC ]; // which queue the process is currently in
++int tickets_original [ NPROC ]; // the number of tickets each process originally had
++int tickets_current [ NPROC ]; // the number of tickets each process currently has
++int time_slices [ NPROC ]; // the number of time slices each process has been
++// scheduled
++};
++# endif // _PSTAT_H_
+\ No newline at end of file
+diff --git a/kernel/spinlock.c b/kernel/spinlock.c
+index 9840302..d00be68 100644
+--- a/kernel/spinlock.c
++++ b/kernel/spinlock.c
+@@ -23,7 +23,11 @@ acquire(struct spinlock *lk)
+ {
+   push_off(); // disable interrupts to avoid deadlock.
+   if(holding(lk))
++  {
++    printf("panic acquire: CPU  already holds lock %p (callers will follow)\n",
++           lk);
+     panic("acquire");
++  }
+ 
+   // On RISC-V, sync_lock_test_and_set turns into an atomic swap:
+   //   a5 = 1
+diff --git a/kernel/spinlock.h b/kernel/spinlock.h
+index 4392820..5316640 100644
+--- a/kernel/spinlock.h
++++ b/kernel/spinlock.h
+@@ -1,3 +1,5 @@
++#ifndef ISSPINLOCK
++#define ISSPINLOCK
+ // Mutual exclusion lock.
+ struct spinlock {
+   uint locked;       // Is the lock held?
+@@ -6,4 +8,4 @@ struct spinlock {
+   char *name;        // Name of lock.
+   struct cpu *cpu;   // The cpu holding the lock.
+ };
+-
++#endif
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index ed65409..2849cf9 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -6,7 +6,7 @@
+ #include "proc.h"
+ #include "syscall.h"
+ #include "defs.h"
+-
++#include "syscall_stat.h"
+ // Fetch the uint64 at addr from the current process.
+ int
+ fetchaddr(uint64 addr, uint64 *ip)
+@@ -101,6 +101,11 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_getuid(void);
++extern uint64 sys_setuid(void);
++extern uint64 sys_history(void);
++extern uint64 sys_settickets(void);
++extern uint64 sys_getpinfo(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,19 +131,63 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_history]   sys_history,
++[SYS_settickets] sys_settickets,
++[SYS_getpinfo] sys_getpinfo,
++};
++char *sys_call_names[] = {
++[SYS_fork]   "fork",
++[SYS_exit]   "exit",
++[SYS_wait]   "wait",
++[SYS_pipe]   "pipe",
++[SYS_read]   "read",
++[SYS_kill]   "kill",
++[SYS_exec]   "exec",
++[SYS_fstat]  "fstat",
++[SYS_chdir]  "chdir",
++[SYS_dup]    "dup",
++[SYS_getpid] "getpid",
++[SYS_sbrk]   "sbrk",
++[SYS_sleep]  "sleep",
++[SYS_uptime] "uptime",
++[SYS_open]   "open",
++[SYS_write]  "write",
++[SYS_mknod]  "mknod",
++[SYS_unlink] "unlink",
++[SYS_link]   "link",
++[SYS_mkdir]  "mkdir",
++[SYS_close]  "close",
++[SYS_history]  "history",
++[SYS_settickets] "settickets",
++[SYS_getpinfo] "getpinfo",
+ };
+-
+ void
+ syscall(void)
+ {
+   int num;
++  int start_tick, end_tick,ret;
+   struct proc *p = myproc();
+-
++  // The SBI front-end puts the syscall number into register a7; we read it from the trap frame....................................................
+   num = p->trapframe->a7;
++
+   if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
+     // Use num to lookup the system call function for num, call it,
+     // and store its return value in p->trapframe->a0
+-    p->trapframe->a0 = syscalls[num]();
++    acquire(&tickslock);
++    start_tick = ticks;
++    release(&tickslock);
++    ret = syscalls[num]();// I have stored return value of sys call .........................
++
++    acquire(&tickslock);
++    end_tick = ticks;
++    release(&tickslock);
++    acquire(&sys_stats[num - 1].lock);
++    sys_stats[num-1].accum_time += (end_tick - start_tick);
++    sys_stats[num - 1].count++;
++    release(&sys_stats[num - 1].lock);
++
++    // p->trapframe->a0 = syscalls[num]();
++    p->trapframe->a0 = ret ;
+   } else {
+     printf("%d %s: unknown sys call %d\n",
+             p->pid, p->name, num);
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index bc5f356..57740a3 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -1,4 +1,5 @@
+ // System call numbers
++#define NSYSCALL     24
+ #define SYS_fork    1
+ #define SYS_exit    2
+ #define SYS_wait    3
+@@ -20,3 +21,7 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_history 22
++#define SYS_settickets 23
++#define SYS_getpinfo 24
++// extern char* sys_call_names[];
+\ No newline at end of file
+diff --git a/kernel/syscall_stat.c b/kernel/syscall_stat.c
+new file mode 100644
+index 0000000..58368bd
+--- /dev/null
++++ b/kernel/syscall_stat.c
+@@ -0,0 +1,38 @@
++#include "types.h"
++#include "param.h"
++// #include "string.h"
++#include "memlayout.h"
++#include "spinlock.h"
++// #include "spinlock.h"
++#include "riscv.h"
++#include "proc.h"
++#include "defs.h"
++#include "syscall_stat.h"
++#include "syscall.h"
++struct syscall_stat sys_stats[NSYSCALL];
++extern char* sys_call_names[];
++void sysstatinit(void)
++{
++    int i = 0;
++    while (i < NSYSCALL)
++    {
++        //     This takes the address of the lock field inside the i-th syscall_stat entry.
++
++        //     In other words, it tells xv6 “here is the spinlock object you need to initialize.”
++
++        // "scstat"
++
++        //     This is a short text label (up to 16 characters) given to the lock for debugging purposes.
++
++    // If you ever have a lock inversion or a deadlock and enable xv6’s lock-debugging prints, you’ll see this name in the kernel’s logs, helping you identify which lock is at fault.
++        // printf("hello before initlock\n");
++        initlock(&sys_stats[i].lock,"scstat");
++        // printf("hello after initlock\n");
++        safestrcpy(sys_stats[i].name,sys_call_names[i+1],NAME_LEN);
++        // printf("after string copy\n");
++        sys_stats[i].count = 0 ;
++        sys_stats[i].accum_time = 0;
++        i++;
++    }
++
++}
+\ No newline at end of file
+diff --git a/kernel/syscall_stat.h b/kernel/syscall_stat.h
+new file mode 100644
+index 0000000..6e191e5
+--- /dev/null
++++ b/kernel/syscall_stat.h
+@@ -0,0 +1,15 @@
++// This is the start of an “include guard,” which prevents this header from being processed more than once if it’s #included multiple times.
++#ifndef SYSCALL_STAT_H
++#define SYSCALL_STAT_H
++#include "spinlock.h"
++#define NAME_LEN 16
++struct syscall_stat {
++    char name[NAME_LEN];
++    int count;
++    int accum_time;
++    struct spinlock lock;
++};
++extern struct syscall_stat sys_stats[];
++extern void sysstatinit(void);
++// The global table, indexed 0 .. N0_SYSCALL-1
++#endif
+\ No newline at end of file
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3b4d5bd..8be0954 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -5,7 +5,9 @@
+ #include "memlayout.h"
+ #include "spinlock.h"
+ #include "proc.h"
+-
++#include "syscall.h"
++#include "pstat.h"
++// struct sy
+ uint64
+ sys_exit(void)
+ {
+@@ -91,3 +93,48 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++// remove.....................................
++uint64
++sys_setuid(void)
++{
++  int uid;
++  argint(0,&uid);
++  if(uid < 0 || uid > 65536)
++    return -1;
++  return setuid(uid);
++}
++
++uint64
++sys_history(void)
++{
++  int sys_id;
++  //struct stat *st;
++  // On RISC-V xv6 (the 64-bit port you’re using), all user‐space addresses are 64 bits wide, so any function that pulls a pointer or address from user registers has to store it in a 64-bit type. That’s why we write:
++  uint64 user_buffer;
++  argint(0,&sys_id);
++  // if(sys_id < 0)
++  //   return -1;
++  // Here, n is 1, so it grabs the second argument (a1 register on RISC-V), interprets it as a pointer, and stores it into the uint64 you passed by pointer.
++
++  argaddr(1, &user_buffer);
++  if ((sys_id < -1) ||  sys_id > NSYSCALL)
++    return -1;
++
++  return history(sys_id,(struct syscall_stat*)user_buffer);
++}
++
++uint64
++sys_settickets(void)
++{
++  int ticket_numbers;
++  argint(0,&ticket_numbers);
++  return settickets(ticket_numbers);
++}
++uint64
++sys_getpinfo(void)
++{
++  uint64 user_buffer;
++  argaddr(0,&user_buffer);
++  return getpinfo((struct pstat *)user_buffer);
++}
+\ No newline at end of file
+diff --git a/kernel/trap.c b/kernel/trap.c
+index d454a7d..79b324b 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -167,6 +167,23 @@ clockintr()
+     acquire(&tickslock);
+     ticks++;
+     wakeup(&ticks);
++    if(ticks % BOOST_INTERVAL == 0)
++    {
++      if(PRINT_BOOST)
++      printf("BOOST at tick %d: moving all to queue 1\n", ticks);
++      struct proc *p;
++      // extern struct proc proc[]; // Add this line if not already present at the top of the file
++      for(p = proc ; p < &proc[NPROC]; p++)
++      {
++        acquire(&p->lock);
++        if(p->state != UNUSED)
++        {
++          p->current_queue = 1;
++          p->runtime = 0;
++        }
++        release(&p->lock);
++      }
++    }
+     release(&tickslock);
+   }
+ 
+diff --git a/user/dummyproc.c b/user/dummyproc.c
+new file mode 100644
+index 0000000..4aedd0d
+--- /dev/null
++++ b/user/dummyproc.c
+@@ -0,0 +1,54 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++// #include "kernel/proc.c"
++int main(int argc,char *argv[])
++{
++    int ticket_numbers  = -1;
++    if(argc != 1 && argc != 2)
++    {
++        printf("invalid arguments or error\n");
++        exit(1);
++    }
++    if(argc == 2)
++    {
++        ticket_numbers = atoi(argv[1]);
++    }
++    if(settickets(ticket_numbers) < 0)
++    {
++        printf("dummyproc: settickets(%d) failed\n", ticket_numbers);
++    }
++    unsigned int loop_count = 1000000000U;
++    int pid = fork();
++    if (pid < 0 )
++    {
++        printf("dummyproc: fork failed\n");
++        exit(1);
++    }
++    // ============ CHILD PROCESS ============
++    if(pid == 0)
++    {
++        unsigned int i = 0;
++        // unsigned int yield_interval = loop_count / 10;
++        for(i = 0 ; i< loop_count; i++)
++        {
++            // if(i % yield_interval == 0)
++            // {
++            //     yield();
++            // }
++        }
++        exit(0);
++    }
++    // ============ PARENT PROCESS ============
++    else
++    {
++        unsigned int i = 0;
++        for(i = 0 ; i< loop_count; i++)
++        {
++
++        }
++        wait(0);
++        exit(0);
++    }
++    return 0;
++}
+\ No newline at end of file
+diff --git a/user/gibuid.c b/user/gibuid.c
+new file mode 100644
+index 0000000..cf1d2fc
+--- /dev/null
++++ b/user/gibuid.c
+@@ -0,0 +1,21 @@
++// #include "kernel/types.h"
++// #include "kernel/stat.h"
++// #include "user/user.h"
++// int main()
++// {
++//     int uid = getuid();
++//     printf("hello world, uid = %d\n", uid);
++
++//     if(setuid(456))
++//     {
++//         printf("successful\n");
++//     }
++//     else
++//     {
++//         printf("Failed\n");
++//     }
++//     uid = getuid();
++//     printf("hello world, uid = %d\n", uid);
++
++//    return 0;
++// }
+diff --git a/user/history.c b/user/history.c
+new file mode 100644
+index 0000000..b9ff3cd
+--- /dev/null
++++ b/user/history.c
+@@ -0,0 +1,39 @@
++#include "kernel/types.h"
++// #include "kernel/stat.h"
++#include "kernel/syscall.h"
++#include "user/user.h"
++#include <stdint.h>
++#define NAME_LEN 16
++struct syscall_stat {
++    char name[NAME_LEN];
++    int count;
++    int accum_time;
++    // uint64_t _padding;
++    // struct spinlock lock;
++};
++static struct syscall_stat stats[NSYSCALL];
++int main(int argc, char *argv[])
++{
++    int id = -1 ;
++    if(argc == 2)
++    {
++        id = atoi(argv[1]);
++    }
++    // struct syscall_stat stats[NSYSCALL];
++    if(history(id,stats) < 0 )
++    {
++        printf("history: invalid arguments or error\n");
++        exit(1);
++    }
++    if(id == -1)
++    {
++        for(int i = 0; i< NSYSCALL; i++)
++        {
++            printf("%d: syscall: %s, #: %d, time: %d\n", i + 1,stats[i].name,stats[i].count,stats[i].accum_time);
++        }
++    }
++    else {
++        printf("%d: syscall: %s, #: %d, time: %d\n", id,stats[0].name,stats[0].count,stats[0].accum_time);
++    }
++    exit(0);
++}
+\ No newline at end of file
+diff --git a/user/myprog.c b/user/myprog.c
+new file mode 100644
+index 0000000..f5a1644
+--- /dev/null
++++ b/user/myprog.c
+@@ -0,0 +1,16 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++int main()
++{
++   printf("hello world\n");
++   char buf[10];
++   gets(buf, 9);
++   int num = atoi(buf);
++
++
++   printf("%d^2 = %d\n", num, num * num);
++
++
++   return 0;
++}
+diff --git a/user/testprocinfo.c b/user/testprocinfo.c
+new file mode 100644
+index 0000000..3663103
+--- /dev/null
++++ b/user/testprocinfo.c
+@@ -0,0 +1,54 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "kernel/param.h"
++#include "user/user.h"
++struct pstat
++{
++    int pid[NPROC];              // the process ID of each process
++    int inuse[NPROC];            // whether this slot of the process table is being used (1 or 0)
++    int inQ[NPROC];              // which queue the process is currently in
++    int tickets_original[NPROC]; // the number of tickets each process originally had
++    int tickets_current[NPROC];  // the number of tickets each process currently has
++    int time_slices[NPROC];      // the number of time slices each process has been
++    // scheduled
++};
++int main(int argc, char *argv[])
++{
++    struct pstat ps;
++    // printf("hi from testprocinfo after struct\n");
++    if (getpinfo(&ps) < 0)
++    {
++        printf("testprocinfo: getpinfo() failed\n");
++        exit(1);
++    }
++    // printf("getpinfo successfully executed\n");
++    printf("PID | InUse | inQ | OrigTickets | CurTickets | TimeSlices\n");
++    int i;
++    for (i = 0; i < NPROC; i++)
++    {
++        // if (ps.inuse[i])
++        {
++            printf(
++                "%d   |   %d   |  %d  |     %d      |     %d      |    %d\n",
++                ps.pid[i],
++                ps.inuse[i],
++                ps.inQ[i],
++                ps.tickets_original[i],
++                ps.tickets_current[i], // Remaining tickets (lottery)
++                ps.time_slices[i]);    // How many timeslices it has actually run
++        }
++        // else 
++        {   
++            if(PRINT_UNUSED_TESTPROC)
++            {
++             printf(
++                "%d   |   %d   |  %d \n",
++                ps.pid[i],
++                ps.inuse[i],
++                ps.inQ[i]
++               );    // How many timeslices it has actually run
++            }
++        }
++    }
++    exit(0);
++}
+\ No newline at end of file
+diff --git a/user/user.h b/user/user.h
+index f16fe27..0312807 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -22,7 +22,13 @@ int getpid(void);
+ char* sbrk(int);
+ int sleep(int);
+ int uptime(void);
+-
++// int getuid(void);
++// int setuid(int);
++struct syscall_stat; // Forward declaration if not already defined elsewhere
++int history(int sys_id, struct syscall_stat*);
++int settickets(int number);
++struct pstat;
++int getpinfo(struct pstat *);
+ // ulib.c
+ int stat(const char*, struct stat*);
+ char* strcpy(char*, const char*);
+@@ -41,3 +47,4 @@ void *memcpy(void *, const void *, uint);
+ // umalloc.c
+ void* malloc(uint);
+ void free(void*);
++// void yield(void);
+diff --git a/user/usys.pl b/user/usys.pl
+index 01e426e..11a6776 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -36,3 +36,6 @@ entry("getpid");
+ entry("sbrk");
+ entry("sleep");
+ entry("uptime");
++entry("history");
++entry("settickets");
++entry("getpinfo");
